@@ -30,6 +30,11 @@ A two-player Magic: The Gathering life tracker built for an iPad sitting beside 
   winner and life by hand. Standings rank by wins, then head-to-head when two are tied, a mini-league (wins
   against the others in the tie) when three or more are tied, then total life left in games won, then a fixed coin flip. Also: the full
   schedule, deck win rates for balancing, a champion screen and a past-winners list.
+  Optional **round time limit** (30, 40 or 50 minutes): start the round clock once decks are shuffled. At time the
+  higher life total wins, and a die roll decides tied life. A game played with **Play here** gets a one-tap
+  "wins on life" button at time; a result entered by hand can be marked **Decided on time**.
+  **Saved setups** fill in an event's players, decks, time limit and house rules in one tap (edit `TOUR_PRESETS`
+  in `index.html` to add one).
 - Match play: single games, best of 3 or best of 5. Score and win pips on screen, a prompt to record the result when
   someone is out, the loser chooses play or draw, and a game recap with a turn-by-turn life graph.
 - Records: head-to-head match and game records by format, by deck matchup, and on the play vs. on the draw, plus
@@ -77,7 +82,8 @@ after a move to a new address, restore from a backup (History → Backup) to bri
 index.html             the whole app
 rules.json             Comprehensive Rules for offline search (updated monthly)
 sw.js                  offline cache (bump VERSION after changes)
-scripts/               rules updater; tournament check (node scripts/2026-11-07-tournament-check.mjs)
+scripts/               rules updater; tournament check (node scripts/2026-11-07-tournament-check.mjs);
+                       round clock browser check (scripts/2026-12-30-round-clock-check.mjs, needs Playwright)
 manifest.webmanifest   Home Screen name and icons
 CNAME                  custom domain for GitHub Pages
 icons/                 app icons
