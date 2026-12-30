@@ -544,6 +544,9 @@ mark { background: rgba(233, 197, 92, .32); color: var(--ink); border-radius: 3p
 .t-champ { text-align: center; padding: 18px; }
 .t-champ b { display: block; font-family: var(--f-title); font-size: clamp(28px, 6vw, 48px); letter-spacing: .06em; }
 .t-err { color: var(--danger); font-size: 13px; margin: 0; }
+.t-clock { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.t-clock b { font-family: var(--f-num); font-weight: 600; font-size: 34px; font-variant-numeric: tabular-nums; min-width: 96px; }
+.t-clock.up b { color: var(--danger); }
 /* ---------- Home, players and stats ---------- */
 .home {
   position: fixed; inset: 0; z-index: 18; background: var(--table); overflow-y: auto; -webkit-overflow-scrolling: touch;
@@ -2545,7 +2548,7 @@ const GUIDES = [
   { id: 'mulligan', title: 'Mulligans', sum: 'Draw seven again, then bottom one card per mulligan.',
     body: ['To mulligan, shuffle your hand into your library and draw a new hand of seven. Then put one card from your hand on the bottom of your library for each mulligan you\'ve taken.',
       'In multiplayer games and in any Brawl game, the first mulligan is free: it doesn\'t count toward the cards you put on the bottom.',
-      'In other two-player games every mulligan counts. If your group plays it differently, agree before the game and save it in House rulings.'],
+      'In other two-player games every mulligan counts. If your group plays it differently (one free mulligan is a common house rule), agree before the game and save it in House rulings.'],
     refs: ['103.5', '103.5c'] },
   { id: 'turn', title: 'Turn order and the first turn', sum: 'The player going first skips their first draw.',
     body: ['A turn goes: untap, upkeep, draw, first main phase, combat, second main phase, end step, cleanup.',
@@ -3318,7 +3321,7 @@ let tour = loadJSON(TOUR_KEY, null);
 let pastTours = loadJSON(TOURS_KEY, []);
 const saveTour = () => saveJSON(TOUR_KEY, tour);
 const savePastTours = () => saveJSON(TOURS_KEY, pastTours);
-const tui = { tab: 'round', entry: null, life: '', confirmEnd: false, msg: '' };
+const tui = { tab: 'round', entry: null, life: '', timed: false, confirmEnd: false, msg: '' };
 let tset = null;
 
 const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
@@ -3433,13 +3436,75 @@ function tourStandings(t) {
   return splitBy(st, x => x.w).flatMap(g => anyResult ? breakTie(t, g) : g.sort((a, b) => a.name.localeCompare(b.name)));
 }
 
+/* Round clock (optional): a time limit per round, started by hand once decks are shuffled. At time the higher life
+   total wins; if life is tied, a die roll decides. */
+const TOUR_LIMITS = [0, 30, 40, 50];
+const tourRound = () => (tour && !tour.over ? tour.rounds[tour.round] : null);
+// Seconds left in the current round: null with no limit or before the clock starts, 0 or less once time is up
+function tourSecsLeft() {
+  const r = tourRound();
+  if (!r || !tour.limit || !r.clockAt) return null;
+  return Math.ceil((r.clockAt + tour.limit * 60000 - Date.now()) / 1000);
+}
+const tourTimeUp = () => { const s = tourSecsLeft(); return s !== null && s <= 0; };
+const fmtClock = s => { s = Math.max(0, s); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+const TIME_RULE = 'Time: the higher life total wins. If life is tied, roll a die.';
+function tourClockHtml() {
+  const r = tourRound();
+  if (!r || !tour.limit) return '';
+  const left = tourSecsLeft(), open = r.tables.some(tb => !tb.result);
+  if (left === null) return open ? `<div class="hr t-clock"><b>${fmtClock(tour.limit * 60)}</b><button class="btn primary" data-tclock="start">Start the round clock</button>
+    <small>${tour.limit} minutes a round. Start it once decks are shuffled.</small></div>` : '';
+  return `<div class="hr t-clock${left <= 0 ? ' up' : ''}"><b id="t-clock">${fmtClock(left)}</b>
+    <small id="t-clock-note">${left <= 0 ? TIME_RULE : `${tour.limit} minutes a round.`}</small>
+    ${open ? `<button class="tog chip-s" data-tclock="restart">${tui.confirmClock ? 'Tap again to restart' : 'Restart clock'}</button>` : ''}</div>`;
+}
+// Runs every second: keeps the countdown current, and announces time once (also over a game in progress)
+function tickTourClock() {
+  const r = tourRound(); if (!r || !tour.limit || !r.clockAt) return;
+  const left = tourSecsLeft(), el = document.getElementById('t-clock');
+  if (el) el.textContent = fmtClock(left);
+  if (left <= 0 && !r.timeCalled) {
+    r.timeCalled = true; saveTour();
+    if (r.tables.some(tb => !tb.result)) toast(`Round ${tour.round + 1} time is up: the higher life total wins. If life is tied, roll a die.`);
+    if (!document.getElementById('sheet-tour').hidden) renderTour();
+  }
+}
+
+/* Saved setups: one tap fills in an event's players, decks, time limit and house rules. The decks are added to the
+   saved deck list if they aren't there yet (matched by name). */
+const TOUR_PRESETS = [
+  { id: 'bday-2027', name: 'Birthday round robin · Jan 2, 2027', players: ['Alex', 'Chris', 'Josh', 'Andrew', 'Kyle'],
+    decks: ['Goblin swarm', 'Mono Black', 'Angels', 'Elves', 'Izzet', 'Green/blue draw', 'White lifegain', 'Mono-blue bounce'],
+    format: 'constructed', limit: 30,
+    rules: ['One free mulligan. After that, normal mulligan rules: draw seven, then bottom one card for each mulligan past the free one.',
+      'Tournament rounds are 30 minutes. At time the higher life total wins; if life is tied, a die roll decides.',
+      'Tournament decks are drawn at random every round, and nobody plays the same deck twice.'] },
+];
+function applyTourPreset(ps) {
+  const same = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+  const ids = ps.decks.map(name => {
+    let k = kits.find(x => same(x.name, name));
+    if (!k) { k = { id: uid(), name, tokens: [], anthems: [] }; kits.push(k); }
+    return k.id;
+  });
+  saveKits();
+  let added = 0;
+  ps.rules.forEach(text => { if (!house.rules.some(r => same(r.text, text))) { house.rules.push({ id: uid(), text }); added++; } });
+  if (added) saveJSON(HOUSE_KEY, house);
+  tset.count = ps.players.length;
+  tset.names = Array.from({ length: 12 }, (_, i) => ps.players[i] || '');
+  tset.decks = new Set(ids); tset.format = ps.format; tset.limit = ps.limit; tset.newDeck = false; tset.err = '';
+  tset.loaded = `${ps.name}: ${ps.players.length} players, ${ids.length} decks, ${ps.limit}-minute rounds${added ? `, ${added} house rule${added === 1 ? '' : 's'} added` : ''}.`;
+}
+
 /* Setup */
 function newTourSetup() {
   // With a roster, players are picked from it (or typed in as guests); without one, the usual names are filled in
   const known = roster.length ? [] : knownNames();
   const count = 5;
   tset = { count, names: Array.from({ length: 12 }, (_, i) => known[i] || ''), decks: new Set(kits.map(k => k.id)),
-    format: 'constructed', life: 20, newDeck: false, err: '' };
+    format: 'constructed', life: 20, limit: 0, newDeck: false, err: '', loaded: '' };
 }
 // Tap a roster player to seat them in the first empty slot (adding a slot if all are full); tap again to remove them
 function toggleTourPlayer(pr) {
@@ -3455,6 +3520,9 @@ function renderTourSetup(body) {
   const short = D < need;
   const rounds = n % 2 ? n : n - 1, matches = n * (n - 1) / 2;
   body.innerHTML = `<div class="dform">
+    <div class="label">Saved setups</div>
+    <div class="toggles">${TOUR_PRESETS.map(ps => `<button class="tog chip-s" data-tpreset="${ps.id}">${escapeHtml(ps.name)}</button>`).join('')}</div>
+    ${tset.loaded ? `<p class="hint">Loaded ${escapeHtml(tset.loaded)}</p>` : ''}
     <div class="label">Players</div>
     <div class="life-step">
       <button class="step" data-tcount="-1" aria-label="Fewer players">−</button><span class="v">${n}</span>
@@ -3472,6 +3540,9 @@ function renderTourSetup(body) {
     ${short ? `<p class="t-err">${n} players need at least ${need} decks so every table in a round has two different decks.</p>` : ''}
     <div class="label">Format</div>
     <div class="toggles">${FORMATS.map(f => `<button class="tog chip-s" data-tformat="${f.id}" aria-pressed="${tset.format === f.id}">${f.name} · ${f.life}</button>`).join('')}</div>
+    <div class="label">Round time limit</div>
+    <div class="toggles">${TOUR_LIMITS.map(m => `<button class="tog chip-s" data-tlimit="${m}" aria-pressed="${tset.limit === m}">${m ? `${m} min` : 'None'}</button>`).join('')}</div>
+    ${tset.limit ? `<p class="hint">${TIME_RULE}</p>` : ''}
     ${tset.err ? `<p class="t-err">${escapeHtml(tset.err)}</p>` : ''}
     <div class="sheet-actions"><button class="btn primary" data-tstart ${short ? 'disabled' : ''}>Start tournament</button></div>
     ${renderPastTours()}
@@ -3488,7 +3559,7 @@ function startTour() {
   const names = Array.from({ length: n }, (_, i) => (tset.names[i] || '').trim() || `Player ${i + 1}`);
   if (new Set(names.map(x => x.toLowerCase())).size !== n) { tset.err = 'Each player needs a different name.'; renderTour(); return; }
   const f = FORMATS.find(x => x.id === tset.format) || FORMATS[0];
-  const t = { id: uid(), started: Date.now(), format: f.id, life: f.life, players: names,
+  const t = { id: uid(), started: Date.now(), format: f.id, life: f.life, limit: tset.limit || 0, players: names,
     decks: kits.filter(k => tset.decks.has(k.id)).map(k => ({ id: k.id, name: k.name })),
     pids: names.map(x => (profileByName(x) || {}).id || null),
     rounds: roundRobin(n), round: 0, over: false };
@@ -3503,13 +3574,22 @@ function tableCard(tb, ti, ri, live) {
   const playing = state.match && state.match.tour && state.match.tour.tid === tour.id && state.match.tour.r === ri && state.match.tour.t === ti && !state.match.over;
   let foot = '';
   if (res) {
-    foot = `<small>${escapeHtml(tName(res.winner === 0 ? tb.a : tb.b))} won · ${res.life} life left${res.src === 'ipad' ? ' · played on this device' : ''}</small>
+    foot = `<small>${escapeHtml(tName(res.winner === 0 ? tb.a : tb.b))} won${res.timed ? ' on time' : ''} · ${res.life} life left${res.src === 'ipad' ? ' · played on this device' : ''}</small>
       ${live ? `<div class="toggles"><button class="tog chip-s danger" data-tclear="${ti}">Clear result</button></div>` : ''}`;
   } else if (live && tui.entry === ti) {
     foot = `<div class="label">Who won?</div>
       <div class="toggles"><button class="tog" data-twin="0" aria-pressed="${tui.win === 0}">${escapeHtml(tName(tb.a))}</button><button class="tog" data-twin="1" aria-pressed="${tui.win === 1}">${escapeHtml(tName(tb.b))}</button></div>
+      ${tour.limit ? `<div class="toggles"><button class="tog chip-s" data-ttimed aria-pressed="${!!tui.timed}">Decided on time</button></div>` : ''}
       <div class="t-life"><span class="hint">Winner's life left</span><input id="t-lifein" type="number" inputmode="numeric" min="0" max="999" value="${escapeHtml(tui.life)}" aria-label="Winner's life left">
       <button class="tog" data-tsave="${ti}" ${tui.win === undefined ? 'disabled' : ''}>Save result</button><button class="tog" data-tcancel>Cancel</button></div>`;
+  } else if (live && playing && tourTimeUp()) {
+    // Time is up on a game being played here: the life totals on the tracker decide it
+    const la = state.players[0].life, lb = state.players[1].life, lead = la > lb ? 0 : 1;
+    foot = la === lb
+      ? `<small>Time. Life is tied at ${la}: roll a die, then tap the winner.</small>
+        <div class="toggles"><button class="tog" data-tcall="0">${escapeHtml(tName(tb.a))} won the roll</button><button class="tog" data-tcall="1">${escapeHtml(tName(tb.b))} won the roll</button></div>`
+      : `<small>Time. ${escapeHtml(tName(tb.a))} ${la}, ${escapeHtml(tName(tb.b))} ${lb}.</small>
+        <div class="toggles"><button class="btn primary" data-tcall="${lead}">${escapeHtml(tName(lead ? tb.b : tb.a))} wins on life</button></div>`;
   } else if (live) {
     foot = `<div class="toggles">${playing ? '<small>Playing on this device now</small>' : `<button class="tog" data-tplay="${ti}">Play here</button>`}
       <button class="tog" data-tenter="${ti}">Enter result</button></div>`;
@@ -3522,6 +3602,7 @@ function renderTourRound(body) {
   if (tour.over) { body.innerHTML = renderChampion(); return; }
   body.innerHTML = `<h3 class="sub-h">Round ${ri + 1} of ${tour.rounds.length}</h3>
     ${r.bye !== null ? `<p class="hint">${escapeHtml(tName(r.bye))} sits out this round.</p>` : ''}
+    ${tourClockHtml()}
     <div class="t-tables">${r.tables.map((tb, ti) => tableCard(tb, ti, ri, true)).join('')}</div>
     ${tui.msg ? `<p class="t-err">${escapeHtml(tui.msg)}</p>` : ''}
     <div class="toggles">
@@ -3572,7 +3653,7 @@ function renderTour() {
     renderTourSetup(body); return;
   }
   tabs.hidden = false;
-  sub.textContent = tour.over ? 'Finished' : `${tour.players.length} players · round ${tour.round + 1} of ${tour.rounds.length}`;
+  sub.textContent = tour.over ? 'Finished' : `${tour.players.length} players · round ${tour.round + 1} of ${tour.rounds.length}${tour.limit ? ` · ${tour.limit}-minute rounds` : ''}`;
   tabs.innerHTML = [['round', tour.over ? 'Result' : 'Round'], ['standings', 'Standings'], ['schedule', 'Schedule'], ['decks', 'Decks']]
     .map(([k, l]) => `<button class="tog rtab" role="tab" data-ttab="${k}" aria-selected="${tui.tab === k}">${l}</button>`).join('');
   ({ round: renderTourRound, standings: renderTourStandings, schedule: renderTourSchedule, decks: renderTourDecks })[tui.tab](body);
@@ -3612,11 +3693,13 @@ function dropHandRecord(tb) {
   hist.matches = hist.matches.filter(x => x.id !== mid); hist.games = hist.games.filter(g => g.matchId !== mid); saveHist();
 }
 // Called after every recorded game: a finished tournament match on this device fills in its table
+let tourTimedCall = false;   // true only while a "wins on time" tap is being recorded
 function tourReport(m) {
   if (!tour || !m.tour || m.tour.tid !== tour.id || !m.over || (m.winner !== 0 && m.winner !== 1)) return;
   const tb = tour.rounds[m.tour.r] && tour.rounds[m.tour.r].tables[m.tour.t];
   if (!tb) return;
   tb.result = { winner: m.winner, life: Math.max(0, state.players[m.winner].life), src: 'ipad', matchId: m.id, at: Date.now() };
+  if (tourTimedCall) tb.result.timed = true;
   saveTour();
   toast(`Round ${m.tour.r + 1}, table ${m.tour.t + 1}: ${state.players[m.winner].name} wins. Saved to the tournament.`, true);
 }
@@ -3645,6 +3728,7 @@ document.getElementById('sheet-tour').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b || b.disabled) return;
   const d = b.dataset;
   if (!('tend' in d)) tui.confirmEnd = false;
+  if (d.tclock !== 'restart') tui.confirmClock = false;
   tui.msg = '';
   if (d.ttab) tui.tab = d.ttab;
   else if (d.tcount) { tset.count = Math.min(12, Math.max(3, tset.count + Number(d.tcount))); tset.err = ''; }
@@ -3657,9 +3741,30 @@ document.getElementById('sheet-tour').addEventListener('click', e => {
     const k = { id: uid(), name, tokens: [], anthems: [] }; kits.push(k); saveKits(); tset.decks.add(k.id); tset.newDeck = false;
   }
   else if (d.tformat) tset.format = d.tformat;
+  else if (d.tlimit) tset.limit = Number(d.tlimit);
+  else if (d.tpreset) { const ps = TOUR_PRESETS.find(x => x.id === d.tpreset); if (ps) applyTourPreset(ps); }
+  else if (d.tclock) {
+    const r = tourRound(); if (!r) return;
+    if (d.tclock === 'restart' && !tui.confirmClock) tui.confirmClock = true;
+    else { r.clockAt = Date.now(); r.timeCalled = false; tui.confirmClock = false; saveTour(); }
+  }
+  else if ('ttimed' in d) tui.timed = !tui.timed;
+  else if (d.tcall) {
+    // Only for the game on this device, and only once time is up
+    const m = state.match, w = Number(d.tcall);
+    if (!m || !m.tour || m.tour.tid !== tour.id || m.tour.r !== tour.round || m.over || state.over || !tourTimeUp()) return;
+    const la = state.players[0].life, lb = state.players[1].life;
+    if (la !== lb && w !== (la > lb ? 0 : 1)) return;
+    tourTimedCall = true;
+    try { closeSheets(); recordResult(w); } finally { tourTimedCall = false; }
+    // Logged after the result so an undo of the result takes this line with it
+    addLog({ p: w, text: la === lb ? `won the die roll at time (life tied at ${la})` : `won on time, ${Math.max(la, lb)} life to ${Math.min(la, lb)}` });
+    save();
+    return;
+  }
   else if ('tstart' in d) { startTour(); return; }
   else if (d.tplay) { playTourMatch(Number(d.tplay)); return; }
-  else if (d.tenter) { tui.entry = Number(d.tenter); tui.win = undefined; tui.life = ''; }
+  else if (d.tenter) { tui.entry = Number(d.tenter); tui.win = undefined; tui.life = ''; tui.timed = false; }
   else if (d.twin) tui.win = Number(d.twin);
   else if ('tcancel' in d) tui.entry = null;
   else if (d.tsave) {
@@ -3667,6 +3772,7 @@ document.getElementById('sheet-tour').addEventListener('click', e => {
     if (!(life >= 0)) { tui.msg = "Enter the winner's life left (0 or more)."; renderTour(); return; }
     const tb = tour.rounds[tour.round].tables[Number(d.tsave)];
     tb.result = { winner: tui.win, life, src: 'hand', at: Date.now() };
+    if (tui.timed && tour.limit) tb.result.timed = true;
     tourHandRecord(tb);
     tui.entry = null; saveTour();
   }
@@ -4115,7 +4221,7 @@ function start(hot) {
   buildPanel(0); buildPanel(1);
   renderBg(0); renderBg(1);
   render();
-  setInterval(renderClock, 1000);
+  setInterval(() => { renderClock(); tickTourClock(); }, 1000);
   window.addEventListener('resize', () => { layoutHalf(0); layoutHalf(1); });
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { layoutHalf(0); layoutHalf(1); });
   // Profile photos load from IndexedDB in the background; seats and avatars fill in when they arrive
